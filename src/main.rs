@@ -81,6 +81,12 @@ async fn prompt(message: &str) -> Result<String> {
     .await?
 }
 
+async fn prompt_password(message: &str) -> Result<String> {
+    print!("{message}");
+    io::stdout().flush()?;
+    Ok(tokio::task::spawn_blocking(rpassword::read_password).await??)
+}
+
 fn chat_id_arg() -> Result<Option<i64>> {
     std::env::args()
         .nth(1)
@@ -108,7 +114,7 @@ async fn login(client: &Client, api_hash: &str) -> Result<()> {
         Ok(_) => {}
         Err(SignInError::PasswordRequired(pw)) => {
             let hint = pw.hint().unwrap_or("none").to_string();
-            let password = prompt(&format!("2FA password (hint: {hint}): ")).await?;
+            let password = prompt_password(&format!("2FA password (hint: {hint}): ")).await?;
             client.check_password(pw, password.as_bytes()).await?;
         }
         Err(e) => bail!(e),
