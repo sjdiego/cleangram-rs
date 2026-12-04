@@ -1,0 +1,12 @@
+[package]
+name = "cleangram"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+grammers-client = "0.12.0"
+grammers-mtsender = "0.12.0"
+grammers-session = "0.12.0"
+tokio = { version = "1.54.1", features = ["full"] }
