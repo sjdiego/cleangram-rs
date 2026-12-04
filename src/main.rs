@@ -2,15 +2,73 @@ use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use grammers_client::peer::Peer;
-use grammers_session::types::PeerRef;
+use anyhow::{Context, Result, anyhow, bail};
+use grammers_client::peer::{Group, Peer};
 use grammers_client::tl;
 use grammers_client::{Client, InvocationError, SignInError};
 use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
+use grammers_session::types::PeerRef;
 
 const SESSION_FILE: &str = "cleangram.session";
+const BATCH_SIZE: usize = 100;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
+    tokio::select! {
+        r = run() => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!("\nInterrupted, exiting.");
+            // A blocked stdin read would otherwise keep the runtime from shutting down.
+            std::process::exit(0);
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    // Validate all local input before touching the network.
+    let api_id: i32 = std::env::var("TG_ID").context("TG_ID not set")?.parse()?;
+    let api_hash = std::env::var("TG_HASH").context("TG_HASH not set")?;
+    let chat_id = chat_id_arg()?;
+
+    let session = Arc::new(SqliteSession::open(SESSION_FILE).await?);
+    let SenderPool { runner, handle, .. } = SenderPool::new(session, api_id);
+    let client = Client::new(handle.clone());
+    let pool = tokio::spawn(runner.run());
+
+    login(&client, &api_hash).await?;
+
+    let groups = list_supergroups(&client).await?;
+    let group = match chat_id {
+        Some(id) => find_group(&groups, id)?,
+        None => choose_group(&groups).await?,
+    };
+    let title = group.title().unwrap_or("<unnamed>");
+    let peer = group
+        .to_ref()
+        .await
+        .map_err(|e| anyhow!(e))?
+        .context("peer not resolvable")?;
+
+    let ids = own_message_ids(&client, peer).await?;
+    println!("Found {} messages.", ids.len());
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    // An explicit chat ID means non-interactive use, so no confirmation.
+    if chat_id.is_none() && !confirm_deletion(title).await? {
+        println!("Aborted.");
+        return Ok(());
+    }
+
+    delete_all(&client, peer, &ids).await?;
+
+    handle.quit();
+    let _ = pool.await;
+    Ok(())
+}
 
 async fn prompt(message: &str) -> Result<String> {
     print!("{message}");
@@ -21,6 +79,14 @@ async fn prompt(message: &str) -> Result<String> {
         Ok(line.trim().to_string())
     })
     .await?
+}
+
+fn chat_id_arg() -> Result<Option<i64>> {
+    std::env::args()
+        .nth(1)
+        .map(|a| a.parse())
+        .transpose()
+        .context("chat ID must be a number")
 }
 
 fn has_left(raw: &tl::enums::Chat) -> bool {
@@ -50,6 +116,65 @@ async fn login(client: &Client, api_hash: &str) -> Result<()> {
     Ok(())
 }
 
+async fn list_supergroups(client: &Client) -> Result<Vec<Group>> {
+    let mut groups = Vec::new();
+    let mut dialogs = client.iter_dialogs();
+    while let Some(dialog) = dialogs.next().await? {
+        if let Peer::Group(g) = dialog.peer()
+            && g.is_megagroup()
+            && !has_left(&g.raw)
+        {
+            groups.push(g.clone());
+        }
+    }
+    if groups.is_empty() {
+        bail!("no supergroups found");
+    }
+    Ok(groups)
+}
+
+fn find_group(groups: &[Group], id: i64) -> Result<&Group> {
+    groups
+        .iter()
+        .find(|g| g.id().bot_api_dialog_id() == Some(id) || g.id().bare_id() == Some(id))
+        .context("chat ID not found among your supergroups")
+}
+
+async fn choose_group(groups: &[Group]) -> Result<&Group> {
+    for (i, g) in groups.iter().enumerate() {
+        let id = g.id().bot_api_dialog_id().unwrap_or_default();
+        println!("{:>3}. {} ({id})", i + 1, g.title().unwrap_or("<unnamed>"));
+    }
+    let n: usize = prompt("Select group number: ").await?.parse().context("not a number")?;
+    n.checked_sub(1)
+        .and_then(|i| groups.get(i))
+        .context("out of range")
+}
+
+async fn own_message_ids(client: &Client, peer: PeerRef) -> Result<Vec<i32>> {
+    println!("Collecting your messages...");
+    let mut ids = Vec::new();
+    let mut it = client.search_messages(peer).sent_by_self();
+    while let Some(m) = it.next().await? {
+        ids.push(m.id());
+    }
+    Ok(ids)
+}
+
+async fn confirm_deletion(title: &str) -> Result<bool> {
+    let answer = prompt(&format!("Permanently delete them from '{title}'?\nType 'yes': ")).await?;
+    Ok(answer.eq_ignore_ascii_case("yes"))
+}
+
+async fn delete_all(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<()> {
+    let mut deleted = 0;
+    for chunk in ids.chunks(BATCH_SIZE) {
+        deleted += delete_batch(client, peer, chunk).await?;
+        println!("Deleted {deleted}/{}", ids.len());
+    }
+    Ok(())
+}
+
 // Sleeps and retries when Telegram asks us to slow down.
 async fn delete_batch(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<usize> {
     loop {
@@ -62,82 +187,4 @@ async fn delete_batch(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<usi
             other => return Ok(other?),
         }
     }
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    let _ = dotenvy::dotenv();
-    tokio::select! {
-        r = run() => r,
-        _ = tokio::signal::ctrl_c() => {
-            println!("\nInterrupted, exiting.");
-            // A blocked stdin read would otherwise keep the runtime from shutting down.
-            std::process::exit(0);
-        }
-    }
-}
-
-async fn run() -> Result<()> {
-    let api_id: i32 = std::env::var("TG_ID").context("TG_ID not set")?.parse()?;
-    let api_hash = std::env::var("TG_HASH").context("TG_HASH not set")?;
-
-    let session = Arc::new(SqliteSession::open(SESSION_FILE).await?);
-    let SenderPool { runner, handle, .. } = SenderPool::new(Arc::clone(&session), api_id);
-    let client = Client::new(handle.clone());
-    let pool = tokio::spawn(runner.run());
-
-    login(&client, &api_hash).await?;
-
-    let mut groups = Vec::new();
-    let mut dialogs = client.iter_dialogs();
-    while let Some(dialog) = dialogs.next().await? {
-        if let Peer::Group(g) = dialog.peer() {
-            if !g.is_megagroup() || has_left(&g.raw) {
-                continue;
-            }
-            groups.push(g.clone());
-        }
-    }
-    if groups.is_empty() {
-        bail!("no groups found");
-    }
-    for (i, g) in groups.iter().enumerate() {
-        println!("{:>3}. {}", i + 1, g.title().unwrap_or("<unnamed>"));
-    }
-
-    let n: usize = prompt("Select group number: ").await?.parse().context("not a number")?;
-    let group = groups.get(n.wrapping_sub(1)).context("out of range")?;
-    let title = group.title().unwrap_or("<unnamed>").to_string();
-    let peer = group
-        .to_ref()
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?
-        .context("peer not resolvable")?;
-
-    println!("Collecting your messages...");
-    let mut ids = Vec::new();
-    let mut it = client.search_messages(peer).sent_by_self();
-    while let Some(m) = it.next().await? {
-        ids.push(m.id());
-    }
-    println!("Found {} messages.", ids.len());
-    if ids.is_empty() {
-        return Ok(());
-    }
-    if !prompt(&format!("Permanently delete them from '{title}'?\nType 'yes': ")).await?
-        .eq_ignore_ascii_case("yes")
-    {
-        println!("Aborted.");
-        return Ok(());
-    }
-
-    let mut deleted = 0;
-    for chunk in ids.chunks(100) {
-        deleted += delete_batch(&client, peer, chunk).await?;
-        println!("Deleted {deleted}/{}", ids.len());
-    }
-
-    handle.quit();
-    let _ = pool.await;
-    Ok(())
 }

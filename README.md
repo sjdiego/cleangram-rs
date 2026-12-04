@@ -33,6 +33,12 @@ cargo run --release
 3. ✅ Type `yes` to confirm.
 4. 🗑️ Your messages are deleted in batches; rate limits are handled automatically.
 
+🤖 **No prompts:** pass the chat ID (shown in the list, e.g. `-1001234567890`) to skip the menu and the confirmation:
+
+```sh
+cargo run --release -- -1001234567890
+```
+
 Press `Ctrl+C` any time to exit.
 
 ## ⚠️ Warning
