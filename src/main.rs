@@ -9,6 +9,7 @@ use grammers_client::{Client, InvocationError, SignInError};
 use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
+use indicatif::ProgressBar;
 
 // Prefixes every status line with a local millisecond timestamp.
 macro_rules! log {
@@ -39,15 +40,17 @@ async fn run() -> Result<()> {
     let api_id: i32 = std::env::var("TG_ID").context("TG_ID not set")?.parse()?;
     let api_hash = std::env::var("TG_HASH").context("TG_HASH not set")?;
     let chat_id = chat_id_arg()?;
-
+    // Passing a chat ID means non-interactive use: no spinner, menu or confirmation.
+    let interactive = chat_id.is_none();
     let session = Arc::new(SqliteSession::open(SESSION_FILE).await?);
     let SenderPool { runner, handle, .. } = SenderPool::new(session, api_id);
     let client = Client::new(handle.clone());
     let pool = tokio::spawn(runner.run());
 
     login(&client, &api_hash).await?;
+    log_me(&client).await?;
 
-    let groups = list_supergroups(&client).await?;
+    let groups = list_supergroups(&client, interactive).await?;
     let group = match chat_id {
         Some(id) => find_group(&groups, id)?,
         None => choose_group(&groups).await?,
@@ -59,19 +62,19 @@ async fn run() -> Result<()> {
         .map_err(|e| anyhow!(e))?
         .context("peer not resolvable")?;
 
-    let ids = own_message_ids(&client, peer).await?;
+    let ids = own_message_ids(&client, peer, interactive).await?;
     log!("Found {} messages.", ids.len());
     if ids.is_empty() {
         return Ok(());
     }
 
     // An explicit chat ID means non-interactive use, so no confirmation.
-    if chat_id.is_none() && !confirm_deletion(title).await? {
+    if interactive && !confirm_deletion(title).await? {
         log!("Aborted.");
         return Ok(());
     }
 
-    delete_all(&client, peer, &ids).await?;
+    delete_all(&client, peer, &ids, interactive).await?;
 
     handle.quit();
     let _ = pool.await;
@@ -111,6 +114,28 @@ fn has_left(raw: &tl::enums::Chat) -> bool {
     }
 }
 
+fn spinner(enabled: bool, message: &'static str) -> ProgressBar {
+    if !enabled {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new_spinner().with_message(message);
+    pb.enable_steady_tick(Duration::from_millis(100));
+    pb
+}
+
+async fn log_me(client: &Client) -> Result<()> {
+    let me = client.get_me().await?;
+    let usernames = me.usernames();
+    let username = me.username().or(usernames.first().copied());
+    log!(
+        "Logged in as {} (@{}, id {})",
+        me.full_name(),
+        username.unwrap_or("no username"),
+        me.id().bare_id().unwrap_or_default()
+    );
+    Ok(())
+}
+
 async fn login(client: &Client, api_hash: &str) -> Result<()> {
     if client.is_authorized().await? {
         log!("Logged in with saved session.");
@@ -132,7 +157,8 @@ async fn login(client: &Client, api_hash: &str) -> Result<()> {
     Ok(())
 }
 
-async fn list_supergroups(client: &Client) -> Result<Vec<Group>> {
+async fn list_supergroups(client: &Client, interactive: bool) -> Result<Vec<Group>> {
+    let pb = spinner(interactive, "Loading your groups...");
     let mut groups = Vec::new();
     let mut dialogs = client.iter_dialogs();
     while let Some(dialog) = dialogs.next().await? {
@@ -143,6 +169,7 @@ async fn list_supergroups(client: &Client) -> Result<Vec<Group>> {
             groups.push(g.clone());
         }
     }
+    pb.finish_and_clear();
     if groups.is_empty() {
         bail!("no supergroups found");
     }
@@ -167,13 +194,15 @@ async fn choose_group(groups: &[Group]) -> Result<&Group> {
         .context("out of range")
 }
 
-async fn own_message_ids(client: &Client, peer: PeerRef) -> Result<Vec<i32>> {
+async fn own_message_ids(client: &Client, peer: PeerRef, interactive: bool) -> Result<Vec<i32>> {
     log!("Collecting your messages...");
+    let pb = spinner(interactive, "Searching messages...");
     let mut ids = Vec::new();
     let mut it = client.search_messages(peer).sent_by_self();
     while let Some(m) = it.next().await? {
         ids.push(m.id());
     }
+    pb.finish_and_clear();
     Ok(ids)
 }
 
@@ -182,22 +211,29 @@ async fn confirm_deletion(title: &str) -> Result<bool> {
     Ok(answer.eq_ignore_ascii_case("yes"))
 }
 
-async fn delete_all(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<()> {
+async fn delete_all(client: &Client, peer: PeerRef, ids: &[i32], interactive: bool) -> Result<()> {
+    let pb = spinner(interactive, "Deleting messages...");
     let mut deleted = 0;
     for chunk in ids.chunks(BATCH_SIZE) {
-        deleted += delete_batch(client, peer, chunk).await?;
-        log!("Deleted {deleted}/{}", ids.len());
+        deleted += delete_batch(client, peer, chunk, &pb).await?;
+        pb.suspend(|| log!("Deleted {deleted}/{}", ids.len()));
     }
+    pb.finish_and_clear();
     Ok(())
 }
 
 // Sleeps and retries when Telegram asks us to slow down.
-async fn delete_batch(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<usize> {
+async fn delete_batch(
+    client: &Client,
+    peer: PeerRef,
+    ids: &[i32],
+    pb: &ProgressBar,
+) -> Result<usize> {
     loop {
         match client.delete_messages(peer, ids).await {
             Err(InvocationError::Rpc(e)) if e.name == "FLOOD_WAIT" => {
                 let secs = u64::from(e.value.unwrap_or(30));
-                log!("Rate limited, waiting {secs}s...");
+                pb.suspend(|| log!("Rate limited, waiting {secs}s..."));
                 tokio::time::sleep(Duration::from_secs(secs + 1)).await;
             }
             other => return Ok(other?),
