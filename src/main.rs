@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use grammers_client::peer::{Group, Peer};
+use grammers_client::peer::Peer;
 use grammers_client::tl;
 use grammers_client::{Client, InvocationError, SignInError};
 use grammers_mtsender::SenderPool;
@@ -20,6 +20,11 @@ macro_rules! log {
 
 const SESSION_FILE: &str = "cleangram.session";
 const BATCH_SIZE: usize = 100;
+const MAX_FLOOD_RETRIES: u32 = 5;
+const DEFAULT_FLOOD_WAIT_SECS: u32 = 30;
+
+#[cfg(test)]
+mod tests;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -50,31 +55,26 @@ async fn run() -> Result<()> {
     login(&client, &api_hash).await?;
     log_me(&client).await?;
 
-    let groups = list_supergroups(&client, interactive).await?;
+    let messenger = TelegramMessenger { client: &client };
+    let groups = list_supergroups(&messenger, interactive).await?;
     let group = match chat_id {
         Some(id) => find_group(&groups, id)?,
         None => choose_group(&groups).await?,
     };
-    let title = group.title().unwrap_or("<unnamed>");
-    let peer = group
-        .to_ref()
-        .await
-        .map_err(|e| anyhow!(e))?
-        .context("peer not resolvable")?;
 
-    let ids = own_message_ids(&client, peer, interactive).await?;
+    let ids = own_message_ids(&messenger, group.peer, interactive).await?;
     log!("Found {} messages.", ids.len());
     if ids.is_empty() {
         return Ok(());
     }
 
     // An explicit chat ID means non-interactive use, so no confirmation.
-    if interactive && !confirm_deletion(title).await? {
+    if interactive && !confirm_deletion(&group.title).await? {
         log!("Aborted.");
         return Ok(());
     }
 
-    delete_all(&client, peer, &ids, interactive).await?;
+    delete_all(&messenger, group.peer, &ids, interactive).await?;
 
     handle.quit();
     let _ = pool.await;
@@ -99,9 +99,11 @@ async fn prompt_password(message: &str) -> Result<String> {
 }
 
 fn chat_id_arg() -> Result<Option<i64>> {
-    std::env::args()
-        .nth(1)
-        .map(|a| a.parse())
+    parse_chat_id(std::env::args().nth(1).as_deref())
+}
+
+fn parse_chat_id(arg: Option<&str>) -> Result<Option<i64>> {
+    arg.map(|a| a.trim().parse())
         .transpose()
         .context("chat ID must be a number")
 }
@@ -125,8 +127,7 @@ fn spinner(enabled: bool, message: &'static str) -> ProgressBar {
 
 async fn log_me(client: &Client) -> Result<()> {
     let me = client.get_me().await?;
-    let usernames = me.usernames();
-    let username = me.username().or(usernames.first().copied());
+    let username = pick_username(me.username(), &me.usernames());
     log!(
         "Logged in as {} (@{}, id {})",
         me.full_name(),
@@ -134,6 +135,10 @@ async fn log_me(client: &Client) -> Result<()> {
         me.id().bare_id().unwrap_or_default()
     );
     Ok(())
+}
+
+fn pick_username<'a>(primary: Option<&'a str>, others: &[&'a str]) -> Option<&'a str> {
+    primary.or_else(|| others.first().copied())
 }
 
 async fn login(client: &Client, api_hash: &str) -> Result<()> {
@@ -157,86 +162,178 @@ async fn login(client: &Client, api_hash: &str) -> Result<()> {
     Ok(())
 }
 
-async fn list_supergroups(client: &Client, interactive: bool) -> Result<Vec<Group>> {
+async fn list_supergroups(messenger: &impl Messenger, interactive: bool) -> Result<Vec<GroupInfo>> {
     let pb = spinner(interactive, "Loading your groups...");
-    let mut groups = Vec::new();
-    let mut dialogs = client.iter_dialogs();
-    while let Some(dialog) = dialogs.next().await? {
-        if let Peer::Group(g) = dialog.peer()
-            && g.is_megagroup()
-            && !has_left(&g.raw)
-        {
-            groups.push(g.clone());
-        }
-    }
+    let groups = messenger.supergroups().await;
     pb.finish_and_clear();
+    let groups = groups?;
     if groups.is_empty() {
         bail!("no supergroups found");
     }
     Ok(groups)
 }
 
-fn find_group(groups: &[Group], id: i64) -> Result<&Group> {
+fn find_group(groups: &[GroupInfo], id: i64) -> Result<&GroupInfo> {
     groups
         .iter()
-        .find(|g| g.id().bot_api_dialog_id() == Some(id) || g.id().bare_id() == Some(id))
+        .find(|g| id_matches(g.peer.id.bot_api_dialog_id(), g.peer.id.bare_id(), id))
         .context("chat ID not found among your supergroups")
 }
 
-async fn choose_group(groups: &[Group]) -> Result<&Group> {
+// Accepts either the Bot API form (-100...) or the bare ID.
+fn id_matches(bot_api_id: Option<i64>, bare_id: Option<i64>, wanted: i64) -> bool {
+    bot_api_id == Some(wanted) || bare_id == Some(wanted)
+}
+
+async fn choose_group(groups: &[GroupInfo]) -> Result<&GroupInfo> {
     for (i, g) in groups.iter().enumerate() {
-        let id = g.id().bot_api_dialog_id().unwrap_or_default();
-        println!("{:>3}. {} ({id})", i + 1, g.title().unwrap_or("<unnamed>"));
+        let id = g.peer.id.bot_api_dialog_id().unwrap_or_default();
+        println!("{:>3}. {} ({id})", i + 1, g.title);
     }
-    let n: usize = prompt("Select group number: ").await?.parse().context("not a number")?;
+    let input = prompt("Select group number: ").await?;
+    Ok(&groups[parse_selection(&input, groups.len())?])
+}
+
+// Converts a 1-based menu choice into a 0-based index.
+fn parse_selection(input: &str, len: usize) -> Result<usize> {
+    let n: usize = input.trim().parse().context("not a number")?;
     n.checked_sub(1)
-        .and_then(|i| groups.get(i))
+        .filter(|&i| i < len)
         .context("out of range")
 }
 
-async fn own_message_ids(client: &Client, peer: PeerRef, interactive: bool) -> Result<Vec<i32>> {
+async fn own_message_ids(
+    messenger: &impl Messenger,
+    peer: PeerRef,
+    interactive: bool,
+) -> Result<Vec<i32>> {
     log!("Collecting your messages...");
     let pb = spinner(interactive, "Searching messages...");
-    let mut ids = Vec::new();
-    let mut it = client.search_messages(peer).sent_by_self();
-    while let Some(m) = it.next().await? {
-        ids.push(m.id());
-    }
+    let ids = messenger.own_message_ids(peer).await;
     pb.finish_and_clear();
-    Ok(ids)
+    ids
 }
 
 async fn confirm_deletion(title: &str) -> Result<bool> {
-    let answer = prompt(&format!("Permanently delete them from '{title}'?\nType 'yes': ")).await?;
-    Ok(answer.eq_ignore_ascii_case("yes"))
+    let answer = prompt(&format!(
+        "Permanently delete them from '{title}'?\nType 'yes': "
+    ))
+    .await?;
+    Ok(is_confirmation(&answer))
 }
 
-async fn delete_all(client: &Client, peer: PeerRef, ids: &[i32], interactive: bool) -> Result<()> {
+fn is_confirmation(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("yes")
+}
+
+// Everything that talks to Telegram's chat data, so the logic around it can be tested with a fake.
+enum DeleteError {
+    FloodWait(Option<u32>),
+    Other(anyhow::Error),
+}
+
+#[derive(Debug)]
+struct GroupInfo {
+    peer: PeerRef,
+    title: String,
+}
+
+trait Messenger {
+    async fn supergroups(&self) -> Result<Vec<GroupInfo>>;
+    async fn own_message_ids(&self, peer: PeerRef) -> Result<Vec<i32>>;
+    async fn delete(&self, peer: PeerRef, ids: &[i32]) -> Result<usize, DeleteError>;
+}
+
+struct TelegramMessenger<'a> {
+    client: &'a Client,
+}
+
+impl Messenger for TelegramMessenger<'_> {
+    async fn supergroups(&self) -> Result<Vec<GroupInfo>> {
+        let mut groups = Vec::new();
+        let mut dialogs = self.client.iter_dialogs();
+        while let Some(dialog) = dialogs.next().await? {
+            if let Peer::Group(g) = dialog.peer()
+                && g.is_megagroup()
+                && !has_left(&g.raw)
+                && let Some(peer) = g.to_ref().await.map_err(|e| anyhow!(e))?
+            {
+                groups.push(GroupInfo {
+                    peer,
+                    title: g.title().unwrap_or("<unnamed>").to_string(),
+                });
+            }
+        }
+        Ok(groups)
+    }
+
+    async fn own_message_ids(&self, peer: PeerRef) -> Result<Vec<i32>> {
+        let mut ids = Vec::new();
+        let mut it = self.client.search_messages(peer).sent_by_self();
+        while let Some(m) = it.next().await? {
+            ids.push(m.id());
+        }
+        Ok(ids)
+    }
+
+    async fn delete(&self, peer: PeerRef, ids: &[i32]) -> Result<usize, DeleteError> {
+        match self.client.delete_messages(peer, ids).await {
+            Ok(n) => Ok(n),
+            Err(InvocationError::Rpc(e)) if e.name == "FLOOD_WAIT" => {
+                Err(DeleteError::FloodWait(e.value))
+            }
+            Err(e) => Err(DeleteError::Other(e.into())),
+        }
+    }
+}
+
+async fn delete_all(
+    messenger: &impl Messenger,
+    peer: PeerRef,
+    ids: &[i32],
+    interactive: bool,
+) -> Result<()> {
     let pb = spinner(interactive, "Deleting messages...");
     let mut deleted = 0;
     for chunk in ids.chunks(BATCH_SIZE) {
-        deleted += delete_batch(client, peer, chunk, &pb).await?;
+        deleted += delete_batch(messenger, peer, chunk, &pb).await?;
         pb.suspend(|| log!("Deleted {deleted}/{}", ids.len()));
     }
     pb.finish_and_clear();
     Ok(())
 }
 
-// Sleeps and retries when Telegram asks us to slow down.
+// Sleeps and retries when Telegram asks us to slow down, up to MAX_FLOOD_RETRIES times.
 async fn delete_batch(
-    client: &Client,
+    messenger: &impl Messenger,
     peer: PeerRef,
     ids: &[i32],
     pb: &ProgressBar,
 ) -> Result<usize> {
+    let mut retries = 0;
     loop {
-        match client.delete_messages(peer, ids).await {
-            Err(InvocationError::Rpc(e)) if e.name == "FLOOD_WAIT" => {
-                let secs = u64::from(e.value.unwrap_or(30));
-                pb.suspend(|| log!("Rate limited, waiting {secs}s..."));
-                tokio::time::sleep(Duration::from_secs(secs + 1)).await;
+        match messenger.delete(peer, ids).await {
+            Ok(n) => return Ok(n),
+            Err(DeleteError::FloodWait(secs)) if retries < MAX_FLOOD_RETRIES => {
+                retries += 1;
+                let delay = flood_wait_delay(secs);
+                pb.suspend(|| {
+                    log!(
+                        "Rate limited, waiting {}s (retry {retries}/{MAX_FLOOD_RETRIES})...",
+                        delay.as_secs()
+                    )
+                });
+                tokio::time::sleep(delay).await;
             }
-            other => return Ok(other?),
+            Err(DeleteError::FloodWait(_)) => {
+                bail!("still rate limited after {MAX_FLOOD_RETRIES} retries")
+            }
+            Err(DeleteError::Other(e)) => return Err(e),
         }
     }
+}
+
+// Waits the requested time plus one second of margin.
+fn flood_wait_delay(requested_secs: Option<u32>) -> Duration {
+    Duration::from_secs(u64::from(requested_secs.unwrap_or(DEFAULT_FLOOD_WAIT_SECS)) + 1)
 }
