@@ -10,6 +10,13 @@ use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
 
+// Prefixes every status line with a local millisecond timestamp.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        println!("[{}] {}", chrono::Local::now().format("%H:%M:%S%.3f"), format!($($arg)*))
+    };
+}
+
 const SESSION_FILE: &str = "cleangram.session";
 const BATCH_SIZE: usize = 100;
 
@@ -19,7 +26,8 @@ async fn main() -> Result<()> {
     tokio::select! {
         r = run() => r,
         _ = tokio::signal::ctrl_c() => {
-            println!("\nInterrupted, exiting.");
+            println!();
+            log!("Interrupted, exiting.");
             // A blocked stdin read would otherwise keep the runtime from shutting down.
             std::process::exit(0);
         }
@@ -52,14 +60,14 @@ async fn run() -> Result<()> {
         .context("peer not resolvable")?;
 
     let ids = own_message_ids(&client, peer).await?;
-    println!("Found {} messages.", ids.len());
+    log!("Found {} messages.", ids.len());
     if ids.is_empty() {
         return Ok(());
     }
 
     // An explicit chat ID means non-interactive use, so no confirmation.
     if chat_id.is_none() && !confirm_deletion(title).await? {
-        println!("Aborted.");
+        log!("Aborted.");
         return Ok(());
     }
 
@@ -105,17 +113,19 @@ fn has_left(raw: &tl::enums::Chat) -> bool {
 
 async fn login(client: &Client, api_hash: &str) -> Result<()> {
     if client.is_authorized().await? {
+        log!("Logged in with saved session.");
         return Ok(());
     }
     let phone = prompt("Phone number (international format): ").await?;
     let token = client.request_login_code(&phone, api_hash).await?;
     let code = prompt("Login code: ").await?;
     match client.sign_in(&token, &code).await {
-        Ok(_) => {}
+        Ok(_) => log!("Login successful."),
         Err(SignInError::PasswordRequired(pw)) => {
             let hint = pw.hint().unwrap_or("none").to_string();
             let password = prompt_password(&format!("2FA password (hint: {hint}): ")).await?;
             client.check_password(pw, password.as_bytes()).await?;
+            log!("Login successful.");
         }
         Err(e) => bail!(e),
     }
@@ -158,7 +168,7 @@ async fn choose_group(groups: &[Group]) -> Result<&Group> {
 }
 
 async fn own_message_ids(client: &Client, peer: PeerRef) -> Result<Vec<i32>> {
-    println!("Collecting your messages...");
+    log!("Collecting your messages...");
     let mut ids = Vec::new();
     let mut it = client.search_messages(peer).sent_by_self();
     while let Some(m) = it.next().await? {
@@ -176,7 +186,7 @@ async fn delete_all(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<()> {
     let mut deleted = 0;
     for chunk in ids.chunks(BATCH_SIZE) {
         deleted += delete_batch(client, peer, chunk).await?;
-        println!("Deleted {deleted}/{}", ids.len());
+        log!("Deleted {deleted}/{}", ids.len());
     }
     Ok(())
 }
@@ -187,7 +197,7 @@ async fn delete_batch(client: &Client, peer: PeerRef, ids: &[i32]) -> Result<usi
         match client.delete_messages(peer, ids).await {
             Err(InvocationError::Rpc(e)) if e.name == "FLOOD_WAIT" => {
                 let secs = u64::from(e.value.unwrap_or(30));
-                println!("Rate limited, waiting {secs}s...");
+                log!("Rate limited, waiting {secs}s...");
                 tokio::time::sleep(Duration::from_secs(secs + 1)).await;
             }
             other => return Ok(other?),
